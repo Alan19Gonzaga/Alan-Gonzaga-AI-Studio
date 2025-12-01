@@ -1,64 +1,190 @@
 import React, { useState, useEffect, useRef } from 'react';
 import Sidebar from './components/Sidebar';
 import ChatMessage from './components/ChatMessage';
-import { Message, Module } from './types';
+import { Message, Module, ChatSession } from './types';
 import { INITIAL_MODULES } from './constants';
 import { sendMessageToGemini } from './services/geminiService';
+import { 
+    loadSessions, 
+    saveSessionsDebounced, 
+    saveSessionsNow,
+    createNewSession, 
+    generateId, 
+    clearAllHistory 
+} from './storage';
 
-// Key for LocalStorage
-const STORAGE_KEY = 'google_analytics_mentor_data_v1';
+const DEFAULT_TITLE = 'Nova Aula';
 
 const App: React.FC = () => {
+  // Global state for all sessions
+  const [sessions, setSessions] = useState<ChatSession[]>([]);
+  const [currentSessionId, setCurrentSessionId] = useState<string>('');
+  
+  // Local state for the current view
   const [messages, setMessages] = useState<Message[]>([]);
+  const [modules, setModules] = useState<Module[]>(INITIAL_MODULES);
+  
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
-  const [modules, setModules] = useState<Module[]>(INITIAL_MODULES);
   
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const initialized = useRef(false);
 
   // Load from local storage on mount
   useEffect(() => {
-    const savedData = localStorage.getItem(STORAGE_KEY);
-    if (savedData) {
-      try {
-        const parsed = JSON.parse(savedData);
-        setMessages(parsed.messages || []);
-        if (parsed.modules) setModules(parsed.modules);
-      } catch (e) {
-        console.error("Failed to load saved state", e);
-      }
+    if (initialized.current) return;
+    initialized.current = true;
+
+    const { sessions: loadedSessions, lastId } = loadSessions();
+
+    if (loadedSessions.length > 0) {
+        setSessions(loadedSessions);
+        // If last session was paused, maybe we shouldn't auto-load it to allow "continuar" logic?
+        // But for UX it's better to load the last state.
+        const targetId = lastId || loadedSessions[0].id;
+        loadSession(targetId, loadedSessions);
     } else {
-      // Initial greeting if no history
-      handleInitialGreeting();
+        handleNewSession();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Save to local storage whenever state changes
+  // Persist changes
   useEffect(() => {
-    if (messages.length > 0) {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify({
-        messages,
-        modules
-      }));
+    if (sessions.length > 0 && currentSessionId) {
+        saveSessionsDebounced(sessions, currentSessionId);
     }
-  }, [messages, modules]);
+  }, [sessions, currentSessionId]);
 
-  // Scroll to bottom on new message
+  // Sync current messages/modules back to the sessions array
+  useEffect(() => {
+    if (!currentSessionId) return;
+
+    setSessions(prevSessions => {
+      const index = prevSessions.findIndex(s => s.id === currentSessionId);
+      if (index === -1) return prevSessions;
+
+      const currentSession = prevSessions[index];
+      
+      // Calculate derived state (summary/paused) based on recent messages
+      let newSummary = currentSession.summary;
+      let newIsPaused = currentSession.isPaused;
+
+      // Logic to extract summary if the last interaction was a "bye"
+      if (messages.length > 0) {
+          const lastMsg = messages[messages.length - 1];
+          const secondLastMsg = messages.length > 1 ? messages[messages.length - 2] : null;
+
+          if (lastMsg.role === 'model' && secondLastMsg && secondLastMsg.role === 'user') {
+              const userText = secondLastMsg.text.toLowerCase();
+              if (userText.includes('até amanhã') || userText.includes('ate amanha') || userText.includes('tchau')) {
+                  newIsPaused = true;
+                  newSummary = lastMsg.text.split('\n')[0].substring(0, 80) + '...';
+              }
+          }
+      }
+      
+      // If user starts typing again in a paused session (and it's not "continuar"), unpause it
+      if (currentSession.isPaused && messages.length > currentSession.messages.length) {
+         const lastUserMsg = messages[messages.length - 1];
+         if (lastUserMsg.role === 'user' && !['continuar', 'retomar'].includes(lastUserMsg.text.toLowerCase())) {
+             newIsPaused = false;
+         }
+      }
+
+      // Avoid unnecessary updates
+      if (
+          currentSession.messages === messages && 
+          currentSession.modules === modules && 
+          currentSession.summary === newSummary &&
+          currentSession.isPaused === newIsPaused
+      ) {
+        return prevSessions;
+      }
+
+      const updatedSession = {
+        ...currentSession,
+        messages,
+        modules,
+        lastModified: Date.now(),
+        summary: newSummary,
+        isPaused: newIsPaused,
+        title: (currentSession.title === DEFAULT_TITLE && messages.find(m => m.role === 'user'))
+          ? generateTitle(messages.find(m => m.role === 'user')!.text)
+          : currentSession.title
+      };
+
+      const newSessions = [...prevSessions];
+      newSessions[index] = updatedSession;
+      return newSessions;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [messages, modules]); 
+
+  // Scroll to bottom
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isLoading]);
 
+  const generateTitle = (text: string) => {
+      const clean = text.replace(/\*\*/g, '').substring(0, 25);
+      return clean.length < text.length ? clean + '...' : clean;
+  };
+
+  const handleNewSession = () => {
+    const newSession = createNewSession();
+    
+    setSessions(prev => [newSession, ...prev]);
+    setCurrentSessionId(newSession.id);
+    
+    // Reset local state
+    setMessages([]);
+    setModules(INITIAL_MODULES);
+    
+    // Immediate save to ensure new session exists in storage
+    saveSessionsNow([newSession, ...sessions], newSession.id);
+    
+    setTimeout(() => handleInitialGreeting(), 100);
+    if(window.innerWidth < 768) setIsSidebarOpen(false);
+  };
+
+  const loadSession = (id: string, sessionsList = sessions) => {
+    const session = sessionsList.find(s => s.id === id);
+    if (session) {
+      setCurrentSessionId(session.id);
+      setMessages(session.messages);
+      setModules(session.modules);
+      if(window.innerWidth < 768) setIsSidebarOpen(false);
+    }
+  };
+
+  const handleDeleteSession = (id: string, e: React.MouseEvent) => {
+      e.stopPropagation();
+      if(!window.confirm("Apagar esta aula do histórico?")) return;
+
+      const newSessions = sessions.filter(s => s.id !== id);
+      setSessions(newSessions);
+      saveSessionsNow(newSessions, id === currentSessionId ? '' : currentSessionId);
+
+      if (id === currentSessionId) {
+          if (newSessions.length > 0) {
+              loadSession(newSessions[0].id, newSessions);
+          } else {
+              handleNewSession(); 
+          }
+      }
+  };
+
   const handleInitialGreeting = async () => {
-    // We send an empty prompt to the AI with the system instruction to trigger the welcome
     setIsLoading(true);
     try {
       const apiKey = process.env.API_KEY || '';
       const response = await sendMessageToGemini([], "Olá professor! Estou pronto para começar.", apiKey);
       
       const welcomeMsg: Message = {
+        id: generateId(),
         role: 'model',
         text: response,
         timestamp: Date.now()
@@ -67,6 +193,7 @@ const App: React.FC = () => {
     } catch (error) {
       console.error(error);
       setMessages([{
+        id: generateId(),
         role: 'model',
         text: "Olá! Parece que estou sem meu caderno de anotações (Erro de API). Verifique sua chave de API.",
         timestamp: Date.now()
@@ -78,27 +205,62 @@ const App: React.FC = () => {
 
   const handleSendMessage = async () => {
     if (!input.trim() || isLoading) return;
+    
+    const inputNormalized = input.trim().toLowerCase();
+    
+    // Variables to track which session/history we are actually adding to
+    let activeSessionId = currentSessionId;
+    let activeMessages = messages;
+
+    // --- RESUME LOGIC ---
+    // If user says "continuar" or "retomar"
+    if (['continuar', 'retomar'].includes(inputNormalized)) {
+       // Check if current session is effectively new/empty (only welcome message)
+       const isCurrentSessionNew = messages.length <= 1;
+
+       if (isCurrentSessionNew) {
+           // Find the most recent paused session
+           const lastPausedSession = sessions
+               .filter(s => s.isPaused)
+               .sort((a, b) => b.lastModified - a.lastModified)[0];
+
+           if (lastPausedSession) {
+               // Switch context to that session
+               activeSessionId = lastPausedSession.id;
+               activeMessages = lastPausedSession.messages;
+               
+               setCurrentSessionId(activeSessionId);
+               // We don't call setMessages here yet, we will update it with the new message included below
+           }
+       }
+    }
 
     const userMsg: Message = {
+      id: generateId(),
       role: 'user',
       text: input.trim(),
       timestamp: Date.now()
     };
 
-    setMessages(prev => [...prev, userMsg]);
+    // Construct new history based on the active session (either the current one or the resumed one)
+    const nextMessages = [...activeMessages, userMsg];
+    
+    // Update State
+    setMessages(nextMessages);
     setInput('');
     setIsLoading(true);
 
-    // Reset textarea height
     if (inputRef.current) {
         inputRef.current.style.height = 'auto';
     }
 
     try {
       const apiKey = process.env.API_KEY || '';
-      const responseText = await sendMessageToGemini(messages, userMsg.text, apiKey);
+      // Send the active history to the API
+      const responseText = await sendMessageToGemini(nextMessages, userMsg.text, apiKey);
 
       const aiMsg: Message = {
+        id: generateId(),
         role: 'model',
         text: responseText,
         timestamp: Date.now()
@@ -108,6 +270,7 @@ const App: React.FC = () => {
     } catch (error) {
       console.error(error);
       const errorMsg: Message = {
+        id: generateId(),
         role: 'model',
         text: "Desculpe, tive um pequeno problema técnico. Podemos tentar novamente?",
         timestamp: Date.now()
@@ -118,16 +281,15 @@ const App: React.FC = () => {
     }
   };
 
-  const handleClearHistory = () => {
-    localStorage.removeItem(STORAGE_KEY);
-    setMessages([]);
-    setModules(INITIAL_MODULES);
-    window.location.reload();
+  const handleClearAll = () => {
+    if (confirm('Tem certeza que deseja apagar TODO o histórico?')) {
+        clearAllHistory();
+        window.location.reload();
+    }
   };
 
   const handleFinishSession = () => {
     setInput("Até amanhã");
-    // We could auto-submit here, but let's let the user confirm or edit
     if (inputRef.current) inputRef.current.focus();
   };
 
@@ -150,7 +312,12 @@ const App: React.FC = () => {
         modules={modules} 
         isOpen={isSidebarOpen} 
         toggleSidebar={() => setIsSidebarOpen(!isSidebarOpen)} 
-        onClearHistory={handleClearHistory}
+        onClearAll={handleClearAll}
+        sessions={sessions}
+        currentSessionId={currentSessionId}
+        onNewSession={handleNewSession}
+        onSelectSession={(id) => loadSession(id)}
+        onDeleteSession={handleDeleteSession}
       />
 
       {/* Main Chat Area */}
@@ -168,11 +335,22 @@ const App: React.FC = () => {
               </svg>
             </button>
             <div className="flex flex-col">
-              <h1 className="text-lg font-bold text-gray-800">Professor de Dados</h1>
-              <span className="text-xs text-green-600 font-medium flex items-center">
-                <span className="w-2 h-2 bg-green-500 rounded-full mr-1 animate-pulse"></span>
-                Online
-              </span>
+              <h1 className="text-lg font-bold text-gray-800">
+                {sessions.find(s => s.id === currentSessionId)?.title || 'Professor de Dados'}
+              </h1>
+              <div className="flex items-center text-xs">
+                {sessions.find(s => s.id === currentSessionId)?.isPaused ? (
+                    <span className="text-orange-500 font-medium flex items-center">
+                         <span className="w-2 h-2 bg-orange-400 rounded-full mr-1"></span>
+                         Aula Pausada
+                    </span>
+                ) : (
+                    <span className="text-green-600 font-medium flex items-center">
+                        <span className="w-2 h-2 bg-green-500 rounded-full mr-1 animate-pulse"></span>
+                        Gravando...
+                    </span>
+                )}
+              </div>
             </div>
           </div>
           
@@ -189,12 +367,12 @@ const App: React.FC = () => {
           {messages.length === 0 && !isLoading && (
              <div className="flex flex-col items-center justify-center h-full text-center text-gray-400 opacity-60">
                 <span className="text-4xl mb-2">🎓</span>
-                <p>Iniciando aula...</p>
+                <p>Iniciando nova aula...</p>
              </div>
           )}
           
           {messages.map((msg, idx) => (
-            <ChatMessage key={`${msg.timestamp}-${idx}`} message={msg} />
+            <ChatMessage key={msg.id || `${msg.timestamp}-${idx}`} message={msg} />
           ))}
           
           {isLoading && (

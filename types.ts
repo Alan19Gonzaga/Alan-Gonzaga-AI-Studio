@@ -1,4 +1,5 @@
 export interface Message {
+  id: string;
   role: 'user' | 'model';
   text: string;
   timestamp: number;
@@ -21,7 +22,17 @@ export enum AnalyticsPhase {
   ACT = 'Agir'
 }
 
-export interface ChatState {
+export interface ChatSession {
+  id: string;
+  title: string;
+  lastModified: number;
   messages: Message[];
-  currentModuleId: string;
+  modules: Module[];
+  summary?: string;
+  isPaused?: boolean;
+}
+
+export interface ChatState {
+  sessions: ChatSession[];
+  currentSessionId: string;
 }
